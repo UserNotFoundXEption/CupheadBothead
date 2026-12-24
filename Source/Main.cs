@@ -17,15 +17,33 @@ public class Main
     public static IEnumerator MainLoop_cr(MonoBehaviour mono)
     {
         Plugin.Log("Main loop started");
+        PlayerInput_hook.enabled = false;
+        PlayerInput_hook.currentInput = default;
+        yield return CupheadTime.WaitForSeconds(mono, 2f);
+
         predictionDic = [];
         currentStep = 0;
-        pathFinder = new();
         currentInput = default;
-
-        yield return CupheadTime.WaitForSeconds(mono, 2f);
+        bool testStarted = false;
+        player = PlayerManager.GetPlayer(PlayerId.PlayerOne);
+        motor = player == null ? null : player.GetComponent<LevelPlayerMotor>();
+        if (motor == null || player.IsDead || Level.Current == null)
+        {
+            Plugin.Log("Bot stopped: missing level, active player or motor.");
+            yield break;
+        }
+        pathFinder = new();
 
         while (true)
         {
+            if (player == null || motor == null || player.IsDead || Level.Current == null)
+            {
+                PlayerInput_hook.enabled = false;
+                currentInput = default;
+                PlayerInput_hook.currentInput = default;
+                yield break;
+            }
+
             FindNewColliders();
             RemoveDestroyedColliders();
 
@@ -38,6 +56,15 @@ public class Main
 
             PredictObjectsMovement();
             GetBestMove();
+            // Opcjonalny jednorazowy test wejścia, niezależny od A*.
+            if (testJump && !testStarted && motor.allowInput && motor.allowJumping
+                && motor.Grounded && motor.jumpManager.state == LevelPlayerMotor.JumpManager.State.Ready
+                && player.GetComponent<BoxCollider2D>() != null)
+            {
+                testStarted = true;
+                currentInput = new Input(0, true);
+                Plugin.Log("TEST: jump requested");
+            }
             Move();
 
             currentStep++;
@@ -71,7 +98,7 @@ public class Main
         foreach (Collider2D col in predictionDic.Keys)
         {
             if(col == null
-                || col.gameObject == null)
+                || !col.isActiveAndEnabled)
             {
                 collidersToRemove.Add(col);
             }
@@ -136,34 +163,58 @@ public class Main
 
     private static void GetBestMove()
     {
-        AbstractPlayerController player = PlayerManager.GetPlayer(PlayerId.PlayerOne);
-        LevelPlayerMotor motor = player.GetComponent<LevelPlayerMotor>();
-        state = new()
+        var box = player.GetComponent<BoxCollider2D>();
+        if (box == null || !box.isActiveAndEnabled)
         {
-            pos = player.transform.position,
-            velY = motor.velocityManager.y,
-            jumpRemaining = motor.properties.jumpHoldMax - motor.jumpManager.timeInAir,
-            dashRemaining = motor.properties.dashTime - motor.dashManager.timer,
-            direction = motor.LookDirection.x > 0f ? Direction.Right : Direction.Left,
-            isGrounded = motor.Grounded,
-            isDashUsed = motor.dashManager.state != LevelPlayerMotor.DashManager.State.Ready
-        };
-
-        if((currentInput.dash && state.isDashUsed)
-            || (currentInput.jump && !state.isGrounded))
-        {
+            currentInput = default;
             return;
         }
 
-        Vector2 halfSize = player.GetComponent<BoxCollider2D>().size / 2f;
-        currentInput = pathFinder.Plan(state, halfSize, predictionDic.Keys)[0];
+        var d = motor.dashManager;
+        var j = motor.jumpManager;
+        var p = motor.properties;
+        Bounds bounds = box.bounds;
+        bool active = d.IsDashing;
+        bool ready = d.state == LevelPlayerMotor.DashManager.State.Ready;
+        bool hold = j.state == LevelPlayerMotor.JumpManager.State.Hold;
+        if (motor.Grounded) pathFinder.floorY = bounds.min.y;
+        if (marginHeights > 0f)
+            pathFinder.margin = Mathf.Max(1f, bounds.size.y * marginHeights);
+        else
+            pathFinder.margin = PathFinder.DefaultMargin;
+        state = new()
+        {
+            pos = bounds.center,
+            rawY = motor.velocityManager.y,
+            jumpRemaining = hold ? Mathf.Max(0f, p.jumpHoldMax - j.timer) : 0f,
+            dashRemaining = active ? Mathf.Max(CupheadTime.FixedDelta, p.dashTime - d.timer) : 0f,
+            direction = pathFinder.IntToDirection(active ? d.direction : motor.TrueLookDirection.x),
+            isGrounded = motor.Grounded,
+            jumpReady = motor.allowJumping && j.state == LevelPlayerMotor.JumpManager.State.Ready,
+            isDashUsed = !motor.Grounded && !ready,
+            dashReady = ready && (!motor.Grounded || d.timeSinceGroundDash > .1f)
+        };
+
+        Input previous = currentInput;
+        currentInput = pathFinder.Plan(state, bounds.extents, predictionDic.Keys)[0];
+        if (currentStep % 10 == 0 || currentInput.jump != previous.jump || currentInput.dash)
+            Plugin.Log($"step={currentStep} pos={state.pos} rawY={state.rawY} vy={motor.velocityManager.Total.y} " +
+                $"ground={motor.Grounded} jumpState={j.state} dashState={d.state} " +
+                $"x={currentInput.x} jump={currentInput.jump} dash={currentInput.dash}");
     }
+
+    public static bool testJump = false;
+    // 0 = stały margines 100. Ustaw 1.5f dla marginesu zależnego od hitboxa.
+    public static float marginHeights = 0f;
 
     private static void Move()
     {
         PlayerInput_hook.currentInput = currentInput;
         PlayerInput_hook.enabled = true;
     }
+
+    public static AbstractPlayerController player;
+    public static LevelPlayerMotor motor;
 
     private static Dictionary<Collider2D, Dictionary<int, List<ColliderPrediction>>> predictionDic;
     private static int currentStep;
@@ -172,5 +223,5 @@ public class Main
     private static Input currentInput;
 
     private static readonly float stepLength = 0.05f;
-    private static readonly int predictionStepsMax = 20;
+    private static readonly int predictionStepsMax = 40;
 }

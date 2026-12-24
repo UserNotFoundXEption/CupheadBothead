@@ -6,8 +6,63 @@ namespace CupheadBothead.Source;
 
 public class PathFinder
 {
-    public int DirectionToInt(Direction dir) => dir == Direction.Left ? -1 : 1;
-    public Direction IntToDirection(int i) => i < 0 ? Direction.Left : Direction.Right;
+    public PathFinder()
+    {
+        floorY = Level.Current.Ground;
+        leftWallX = Level.Current.Left;
+        rightWallX = Level.Current.Right;
+        speed = Motor.properties.moveSpeed;
+        jumpPower = Motor.jumpPower;
+        maxY = Motor.properties.maxSpeedY;
+        fallRate = maxY / (Motor.properties.timeToMaxY * 60f);
+        yEase = Motor.properties.yEase;
+        maxJumpHold = Motor.properties.jumpHoldMax;
+        dashSpeed = Motor.properties.dashSpeed;
+        dashDuration = Motor.properties.dashTime;
+
+        Plugin.Log(
+            $"\n===== PLAYER PHYSICS =====\n" +
+            $"floorY: {floorY}\n" +
+            $"leftWallX: {leftWallX}\n" +
+            $"rightWallX: {rightWallX}\n" +
+            $"speed: {speed}\n" +
+            $"jumpPower: {jumpPower}\n" +
+            $"maxSpeedY: {maxY}\n" +
+            $"timeToMaxY: {Motor.properties.timeToMaxY}\n" +
+            $"fallRate: {fallRate}\n" +
+            $"yEase: {yEase}\n" +
+            $"margin: {margin}\n" +
+            $"maxJumpHold: {maxJumpHold}\n" +
+            $"dashSpeed: {dashSpeed}\n" +
+            $"dashDuration: {dashDuration}\n" +
+            $"==========================");
+    }
+
+    public int DirectionToInt(Direction dir)
+    {
+        return dir switch
+        {
+            Direction.Left => -1,
+            Direction.Right => 1,
+            _ => 0
+        };
+    }
+
+    public Direction IntToDirection(int i)
+    {
+        if (i < 0)
+        {
+            return Direction.Left;
+        }
+        else if (i == 0)
+        {
+            return Direction.Neutral;
+        }
+        else
+        {
+            return Direction.Right;
+        }
+    }
 
     sealed class Node : IComparable<Node>
     {
@@ -25,13 +80,12 @@ public class PathFinder
         }
     }
 
-    // Wywołuj co 50 ms z rzeczywistym stanem. Wykonaj tylko wynik[0].
     public Input[] Plan(State start, Vector2 halfSize, IEnumerable<Collider2D> activeColliders)
     {
         half = halfSize;
-        if (margin <= 0 
-            || half.x <= 0 
-            || half.y <= 0 
+        if (margin <= 0
+            || half.x <= 0
+            || half.y <= 0
             || rightWallX - leftWallX < 2 * half.x)
         {
             throw new ArgumentException("Sprawdź hitbox, granice i Margin.");
@@ -50,7 +104,7 @@ public class PathFinder
                                         bounds.max.x + half.x, bounds.max.y + half.y));
         }
 
-        Node root = new(){ S = start };
+        Node root = new() { S = start };
         PriorityQueue queueOpen = new();
         queueOpen.Enqueue(root);
 
@@ -83,9 +137,9 @@ public class PathFinder
             for (int i = 0; i < choices.Length; i++)
             {
                 Node child = Expand(node, i, ++serial);
-                if(child != null && child.F < best.G)
+                if (child != null && child.F < best.G)
                 {
-                    if(child.Depth == maxDepth)
+                    if (child.Depth == maxDepth)
                     {
                         best = child;
                     }
@@ -99,7 +153,7 @@ public class PathFinder
 
         Input[] plan = new Input[maxDepth];
         node = best;
-        while(node.Parent != null)
+        while (node.Parent != null)
         {
             plan[node.Depth - 1] = node.Action;
             node = node.Parent;
@@ -108,32 +162,41 @@ public class PathFinder
         return plan;
     }
 
+    private float MinX => leftWallX + half.x;
+    private float MaxX => rightWallX - half.x;
+
     Node Expand(Node parent, int index, int id)
     {
         State s = parent.S;
         Input a = choices[index];
-        if (s.dashRemaining > 0)
+        // Trwający unik musi dobiec końca. Przy ścianie można skakać pionowo.
+        if (!s.IsDashing && ((a.x < 0 && s.pos.x <= MinX + .01f) ||
+                              (a.x > 0 && s.pos.x >= MaxX - .01f))) return null;
+        if (s.IsDashing)
         {
             if (index != 0) return null;
             a = new Input(DirectionToInt(s.direction));
         }
         else if (a.dash)
         {
-            if (!s.isGrounded && s.isDashUsed) return null;
+            if (!s.CanDash) return null;
+            s.dashReady = false;
             s.dashRemaining = dashDuration;
             s.direction = IntToDirection(a.x);
             if (!s.isGrounded) s.isDashUsed = true;
-            s.jumpRemaining = s.velY = 0;
+            s.jumpRemaining = s.rawY = 0;
         }
         else if (a.jump)
         {
             if (s.isGrounded)
             {
                 s.isGrounded = false;
-                s.velY = jumpSpeed;
+                if (!s.jumpReady) return null;
+                s.jumpReady = false;
+                s.rawY = jumpPower;
                 s.jumpRemaining = maxJumpHold;
             }
-            else if (s.jumpRemaining <= 0 || s.velY <= 0) return null;
+            else if (!s.CanExtendJump) return null;
         }
         else s.jumpRemaining = 0;
 
@@ -144,6 +207,12 @@ public class PathFinder
             s.direction = IntToDirection(a.x);
         }
 
+        // Koszt utraty części zasięgu nowego uniku przez ścianę.
+        if (a.dash && dashSpeed * dashDuration > 0f)
+        {
+            float room = a.x < 0 ? s.pos.x - MinX : MaxX - s.pos.x;
+            cost += 20f * (1f - Mathf.Clamp01(room / (dashSpeed * dashDuration)));
+        }
         float peak = 0;
         for (int j = 0; j < Substeps; j++)
         {
@@ -154,31 +223,40 @@ public class PathFinder
             if (s.dashRemaining < .00001f) s.dashRemaining = 0;
             float free = dt - dash;
             s.pos.x = Mathf.Clamp(before.x + a.x * (dashSpeed * dash + speed * free),
-                                      leftWallX + half.x, rightWallX - half.x);
+                                      MinX, MaxX);
             if (!s.isGrounded && free > 0)
             {
-                float hold = Mathf.Min(s.jumpRemaining, free);
-                s.jumpRemaining -= hold;
-                s.velY -= gravity * (free - .65f * hold);
-                s.pos.y += s.velY * free;
-                if (s.velY <= 0) s.jumpRemaining = 0;
-                if (s.pos.y <= floorY + half.y)
+                // HandleJumping -> HandleFalling -> VelocityManager.Total.
+                // rawY rośnie w dół, pozycja w świecie rośnie w górę.
+                if (s.jumpRemaining > 0f)
+                {
+                    s.rawY = jumpPower;
+                    s.jumpRemaining = Mathf.Max(0f, s.jumpRemaining - free);
+                }
+                s.rawY = Mathf.Clamp(s.rawY + fallRate * free, -10f, 1f);
+                float vy = EaseUtils.Ease(yEase, maxY, -maxY, s.rawY * .5f + .5f);
+                s.pos.y += vy * free;
+                if (vy <= 0f && s.pos.y <= floorY + half.y)
                 {
                     s.pos.y = floorY + half.y;
                     s.isGrounded = true;
+                    s.jumpReady = true;
                     s.isDashUsed = false;
-                    s.velY = s.jumpRemaining = 0;
+                    s.rawY = s.jumpRemaining = 0;
                 }
             }
             peak = Mathf.Max(peak, Risk(before, s.pos));
-            if (!s.isGrounded) cost += (s.jumpRemaining > 0 ? .02f : .04f) / Substeps;
+            if (!s.isGrounded) cost += (s.jumpRemaining > 0 ? .002f : .004f) / Substeps;
             if (s.isDashUsed || dash > 0) cost += .05f / Substeps;
         }
 
+        s.dashReady = !s.IsDashing && !s.isDashUsed;
+
+        float wallDistance = Mathf.Min(s.pos.x - MinX, MaxX - s.pos.x);
+        cost += .35f * (1f - Mathf.Clamp01(wallDistance / (margin * 1.6f)));
+
         float g = parent.G + cost + peak;
         int depth = parent.Depth + 1;
-        // Każde następne przejście obejmuje swój punkt startowy,
-        // więc jego ryzyko jest dolnym ograniczeniem przyszłego kosztu.
         float h = depth == maxDepth ? 0 : Risk(s.pos, s.pos);
         return new Node
         {
@@ -192,8 +270,6 @@ public class PathFinder
         };
     }
 
-    // Obwiednia całego przesunięcia w podkroku. Konserwatywna na skosach.
-    // Najmniejsza odległość daje maksymalne ryzyko spośród colliderów.
     float Risk(Vector2 a, Vector2 b)
     {
         Vector2 lo = Vector2.Min(a, b), hi = Vector2.Max(a, b);
@@ -210,17 +286,18 @@ public class PathFinder
         return 10 * proximity * proximity;
     }
 
-    public float floorY = -10f;
-    public float leftWallX = -600f;
-    public float rightWallX = 600f;
-    public float speed = 5;
-    public float jumpSpeed = 9;
-    public float gravity = 25;
-    public float maxJumpHold = 0.18f;
-    public float dashSpeed = 13;
-    public float dashDuration = .15f;
-    public float margin = 1;
-    public int maxExpanded = 400;
+    public float floorY;
+    public float leftWallX;
+    public float rightWallX;
+    public float speed;
+    public float jumpPower, maxY, fallRate;
+    public EaseUtils.EaseType yEase;
+    public float maxJumpHold;
+    public float dashSpeed;
+    public float dashDuration;
+    public const float DefaultMargin = 100f;
+    public float margin = DefaultMargin;
+    public int maxExpanded = 2000;
     public const int maxDepth = 20;
 
     private Vector2 half;
@@ -234,15 +311,26 @@ public class PathFinder
         new(-1,false,true), new(1,false,true)
     ];
 
+    private AbstractPlayerController Player => Main.player;
+    private LevelPlayerMotor Motor => Main.motor;
+
     public struct State
     {
         public Vector2 pos;
-        public float velY;
+        public float rawY;
         public float jumpRemaining;
         public float dashRemaining;
         public Direction direction;
-        public bool isGrounded;
+        public bool isGrounded, jumpReady;
         public bool isDashUsed;
+        public bool dashReady;
+
+        public readonly bool IsDashing => dashRemaining > 0f;
+        public readonly bool CanDash => dashReady && !IsDashing && !isDashUsed;
+        public readonly bool CanExtendJump => !isGrounded
+            && !IsDashing
+            && rawY < 0f
+            && jumpRemaining > 0f;
     }
 
     private class PriorityQueue
@@ -273,7 +361,7 @@ public class PathFinder
             int last = nodes.Count - 1;
             nodes[0] = nodes[last];
             nodes.RemoveAt(last);
-            
+
             int i = 0;
             while (true)
             {
@@ -313,7 +401,7 @@ public class PathFinder
         }
 
         public int Count => nodes.Count;
-     
+
         private readonly List<Node> nodes = [];
     }
 }

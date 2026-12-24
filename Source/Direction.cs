@@ -8,5 +8,6 @@ namespace CupheadBothead.Source;
 public enum Direction
 {
     Left,
-    Right
+    Right,
+    Neutral
 }
